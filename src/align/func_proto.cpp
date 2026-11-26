@@ -30,20 +30,47 @@ struct StackConfig
    size_t                gap;
    AlignStack::StarStyle star_style;
    AlignStack::StarStyle amp_style;
+   bool                  ref_prev;
 };
 
 
-//! What is kept for one (level, brace level).
+//! What is aligned during one pass over the chunks.
+struct ProtoPass
+{
+   bool names;  //! the function names
+   bool parens; //! the open parenthesis (align_func_proto_paren)
+   bool braces; //! the open braces of single-line functions
+};
+
+//! The passes over the chunks.
+constexpr ProtoPass NAMES_AND_BRACES = { true, false, true };
+constexpr ProtoPass NAMES_ONLY       = { true, false, false };
+constexpr ProtoPass PARENS_ONLY      = { false, true, false };
+constexpr ProtoPass BRACES_ONLY      = { false, false, true };
+
+
+/**
+ * What is kept for one (level, brace level).
+ *
+ * The constructors and destructors have their own groups, with their own
+ * line skip budget: they have no return type, so their names are not
+ * aligned and they don't belong to the groups of the other functions.
+ */
 struct LevelState
 {
    explicit LevelState(const LineSkipConfig &skip_cfg)
       : budget(skip_cfg)
+      , ctor_budget(skip_cfg)
    {
    }
 
-   std::unique_ptr<AlignStack> names;  //! the function names
-   std::unique_ptr<AlignStack> braces; //! the open braces of single-line functions
-   LineSkipConfig              budget; //! the line skip budget
+   std::unique_ptr<AlignStack> names;       //! the function names
+   std::unique_ptr<AlignStack> parens;      //! the open parenthesis of the functions
+   std::unique_ptr<AlignStack> braces;      //! the open braces of single-line functions
+   std::unique_ptr<AlignStack> ctor_parens; //! the open parenthesis of the constructors
+   std::unique_ptr<AlignStack> ctor_braces; //! the open braces of single-line constructors
+   LineSkipConfig              budget;      //! the line skip budget of the functions
+   LineSkipConfig              ctor_budget; //! the line skip budget of the constructors
 };
 
 
@@ -57,6 +84,7 @@ static AlignStack &get_stack(std::unique_ptr<AlignStack> &stack, const StackConf
       stack->m_gap        = config.gap;
       stack->m_star_style = config.star_style;
       stack->m_amp_style  = config.amp_style;
+      stack->m_ref_prev   = config.ref_prev;
    }
    return(*stack);
 }
@@ -72,16 +100,156 @@ static void new_lines(std::unique_ptr<AlignStack> &stack, size_t cnt)
 }
 
 
+//! Whether there is no newline from 'first' to 'last', comments included.
+static bool is_on_one_line(const Chunk *first, const Chunk *last)
+{
+   for (const Chunk *tmp = first; tmp->IsNotNullChunk(); tmp = tmp->GetNext())
+   {
+      if (  tmp->IsNewline()
+         || tmp->GetNlCount() > 0)
+      {
+         return(false);
+      }
+
+      if (tmp == last)
+      {
+         return(true);
+      }
+   }
+
+   return(false);
+}
+
+
+/**
+ * Returns the open parenthesis following the function name 'func', after its
+ * template arguments if any, or the null chunk if there is none.
+ */
+static Chunk *get_func_paren(Chunk *func)
+{
+   Chunk *paren = func->GetNextNc();
+
+   // skip the template arguments, i.e. 'foo<T>('
+   if (paren->Is(E_Token::CT_ANGLE_OPEN))
+   {
+      paren = paren->GetClosingParen()->GetNextNc();
+   }
+
+   if (  paren->IsNot(E_Token::CT_FPAREN_OPEN)
+      || paren->GetLevel() != func->GetLevel())
+   {
+      return(Chunk::NullChunkPtr);
+   }
+   return(paren);
+}
+
+
+/**
+ * Whether 'prev', the chunk before a constructor or destructor name, can be
+ * the start of its declaration (or the end of what comes before a declaration).
+ */
+static bool can_precede_ctor_declaration(const Chunk *prev, const Chunk *name)
+{
+   if (  prev->IsNullChunk()
+      || (  prev->TestFlags(PCF_IN_PREPROC)
+         && !name->TestFlags(PCF_IN_PREPROC)))
+   {
+      return(true);
+   }
+
+   switch (prev->GetType())
+   {
+   case E_Token::CT_SEMICOLON:
+   case E_Token::CT_BRACE_OPEN:
+   case E_Token::CT_BRACE_CLOSE:
+   case E_Token::CT_VBRACE_OPEN:
+   case E_Token::CT_VBRACE_CLOSE:
+   case E_Token::CT_ACCESS_COLON:
+   case E_Token::CT_QUALIFIER:      // explicit, inline, virtual, ...
+   case E_Token::CT_CONSTEXPR:
+   case E_Token::CT_FRIEND:
+   case E_Token::CT_DESTRUCTOR:     // '~'
+   case E_Token::CT_DC_MEMBER:      // 'A::A'
+   case E_Token::CT_ANGLE_CLOSE:    // 'template <class T>'
+   case E_Token::CT_ATTRIBUTE:
+   case E_Token::CT_SQUARE_CLOSE:   // '[[nodiscard]]'
+   case E_Token::CT_TYPE:           // a macro, as 'DLL_API'
+   case E_Token::CT_WORD:
+   case E_Token::CT_MACRO:
+      return(true);
+
+   case E_Token::CT_PAREN_CLOSE:    // '__declspec(dllexport)'
+   case E_Token::CT_FPAREN_CLOSE:
+      return(  prev->GetParentType() == E_Token::CT_DECLSPEC
+            || prev->GetParentType() == E_Token::CT_ATTRIBUTE);
+
+   default:
+      return(false);
+   }
+}
+
+
+/**
+ * Whether 'name' is a call of a constructor, not its declaration, which the
+ * tokenizer can also mark as CT_FUNC_CLASS_PROTO or CT_FUNC_CLASS_DEF, as
+ * 'B()' in 'B(int a) : B() {}', 'Point(0)' in 'Point origin = Point(0);' or
+ * 'Duration(1)' in 'neg = -Duration(1);'.
+ */
+static bool is_ctor_call(const Chunk *name)
+{
+   return(!can_precede_ctor_declaration(name->GetPrevNcNnl(), name));
+}
+
+
+//! Whether 'pc' is the name of a constructor or destructor prototype or definition.
+static bool is_ctor_name(const Chunk *pc)
+{
+   if (pc->Is(E_Token::CT_FUNC_CLASS_PROTO))
+   {
+      return(!is_ctor_call(pc));
+   }
+
+   if (pc->IsNot(E_Token::CT_FUNC_CLASS_DEF))
+   {
+      return(false);
+   }
+   log_rule_B("align_single_line_func");
+   return(  options::align_single_line_func()
+         && !is_ctor_call(pc));
+}
+
+
+//! Whether 'pc' is the name of a function aligned by align_func_proto.
+static bool is_func_name(const Chunk *pc)
+{
+   if (pc->Is(E_Token::CT_FUNC_PROTO))
+   {
+      return(true);
+   }
+
+   if (pc->IsNot(E_Token::CT_FUNC_DEF))
+   {
+      return(false);
+   }
+   log_rule_B("align_single_line_func");
+   return(options::align_single_line_func());
+}
+
+
 /**
  * Whether 'pc' follows another function name or a variable definition on its
  * line, at the same level and brace level: aligning both names on the same
  * line would glue the second one to its return type ('int g(); inthh();'),
  * or move it further on each run with align_var_def ('int x; long yy();').
+ * Only the first function of a line is aligned. With
+ * align_func_proto_paren=true, the constructors and destructors count too.
  * A newline at a deeper level than 'pc', as in a parameter list or in a
  * function body, does not end the line.
  */
 static bool is_after_decl_on_line(Chunk *pc)
 {
+   log_rule_B("align_func_proto_paren");
+   const bool with_ctors = options::align_func_proto_paren();
    // whether a statement ends between 'tmp' and 'pc': the tokenizer can also
    // mark the return type of a prototype as a variable definition, as
    // 'string' in 'static std::string&& get();'
@@ -102,13 +270,13 @@ static bool is_after_decl_on_line(Chunk *pc)
          after_end = true;
       }
 
-      if (  (  tmp->Is(E_Token::CT_FUNC_PROTO)
-            || (  tmp->Is(E_Token::CT_FUNC_DEF)
-               && options::align_single_line_func())
+      if (  tmp->GetLevel() == pc->GetLevel()
+         && tmp->GetBraceLevel() == pc->GetBraceLevel()
+         && (  is_func_name(tmp)
             || (  after_end
-               && tmp->TestFlags(PCF_VAR_1ST)))
-         && tmp->GetLevel() == pc->GetLevel()
-         && tmp->GetBraceLevel() == pc->GetBraceLevel())
+               && tmp->TestFlags(PCF_VAR_1ST))
+            || (  with_ctors
+               && is_ctor_name(tmp))))
       {
          return(true);
       }
@@ -129,9 +297,24 @@ static void end_stack(std::unique_ptr<AlignStack> &stack)
 }
 
 
-void align_func_proto(size_t span)
+/**
+ * Does one pass over the chunks.
+ *
+ * When align_func_proto_paren=true, the names, the open parenthesis and the
+ * open braces are aligned in separate passes: aligning the names moves the
+ * parenthesis and aligning the parenthesis moves the braces, so each kind of
+ * stack is flushed only when the columns of the previous kind are final.
+ */
+static void align_func_proto_pass(size_t span, const ProtoPass &pass)
 {
    LOG_FUNC_ENTRY();
+   LOG_FMT(LAS, "%s(%d): pass: names %d, parens %d, braces %d\n",
+           __func__, __LINE__, pass.names, pass.parens, pass.braces);
+
+   // The constructors and destructors are only considered when their
+   // open parenthesis are aligned.
+   log_rule_B("align_func_proto_paren");
+   const bool with_ctors = options::align_func_proto_paren();
 
    log_rule_B("align_func_proto_thresh");
    const int mythresh = options::align_func_proto_thresh();
@@ -146,6 +329,20 @@ void align_func_proto(size_t span)
       options::align_func_proto_gap(),
       static_cast<AlignStack::StarStyle>(options::align_func_proto_star_style()),
       static_cast<AlignStack::StarStyle>(options::align_func_proto_amp_style()),
+      false,
+   };
+
+   log_rule_B("align_func_proto_paren_gap");
+   const StackConfig parens_config
+   {
+      span,
+      mythresh,
+      options::align_func_proto_paren_gap(),
+      AlignStack::SS_IGNORE,
+      AlignStack::SS_IGNORE,
+      // the open parenthesis follows the name: an operator name such as '*'
+      // or '&' must not be taken for a pointer operator
+      true,
    };
 
    log_rule_B("align_single_line_brace_gap");
@@ -156,6 +353,7 @@ void align_func_proto(size_t span)
       options::align_single_line_brace_gap(),
       AlignStack::SS_IGNORE,
       AlignStack::SS_IGNORE,
+      false,
    };
 
    // Line skip configuration (resolve -1 to global value)
@@ -176,8 +374,8 @@ void align_func_proto(size_t span)
 
    // Issue #2984: the states per (level, brace level), created on demand
    std::map<std::pair<size_t, size_t>, LevelState> states;
-   bool                                            look_bro = false;
-   Chunk                                           *toadd;
+   bool                                            look_bro      = false;
+   bool                                            look_ctor_bro = false;
 
    for (Chunk *pc = Chunk::GetHead(); pc->IsNotNullChunk(); pc = pc->GetNext())
    {
@@ -194,7 +392,8 @@ void align_func_proto(size_t span)
          && (  !pc->TestFlags(PCF_IN_FCN_CALL)               // Issue #2831
             || pc->GetLevel() <= pc->GetBraceLevel()))       // not in the parenthesis
       {
-         look_bro = false;
+         look_bro      = false;
+         look_ctor_bro = false;
 
          // Get filtered newline count once for current level/brace_level
          // This modifies the budget which is shared across all stacks at this level
@@ -206,39 +405,82 @@ void align_func_proto(size_t span)
             for (auto &entry : states)
             {
                new_lines(entry.second.names, nl_cnt);
+               new_lines(entry.second.parens, nl_cnt);
             }
          }
          new_lines(state.braces, nl_cnt);
+
+         if (with_ctors)
+         {
+            const size_t ctor_nl_cnt = pc->GetNlCountFiltered(state.ctor_budget);
+
+            if (ctor_nl_cnt > 0)
+            {
+               for (auto &entry : states)
+               {
+                  new_lines(entry.second.ctor_parens, ctor_nl_cnt);
+               }
+            }
+            new_lines(state.ctor_braces, ctor_nl_cnt);
+         }
       }
-      else if (  (  pc->Is(E_Token::CT_FUNC_PROTO)
-                 || (  pc->Is(E_Token::CT_FUNC_DEF)
-                    && options::align_single_line_func()))
+      else if (  is_func_name(pc)
               && !is_after_decl_on_line(pc))
       {
-         log_rule_B("align_single_line_func");
-         log_rule_B("align_on_operator");
+         if (pass.names)
+         {
+            log_rule_B("align_on_operator");
+            Chunk *toadd = pc;
 
-         if (  pc->GetParentType() == E_Token::CT_OPERATOR
-            && options::align_on_operator())
-         {
-            toadd = pc->GetPrevNcNnl();
+            if (  pc->GetParentType() == E_Token::CT_OPERATOR
+               && options::align_on_operator())
+            {
+               toadd = pc->GetPrevNcNnl();
+            }
+            Chunk *tmp = step_back_over_member(toadd);
+            LOG_FMT(LAS, "%s(%d): 'tmp' text is '%s', orig line is %zu, orig col is %zu, level is %zu, brace level is %zu\n",
+                    __func__, __LINE__, tmp->GetLogText(), tmp->GetOrigLine(), tmp->GetOrigCol(),
+                    tmp->GetLevel(), tmp->GetBraceLevel());
+            AlignStack &stack = get_stack(state.names, names_config);
+            stack.Add(tmp);
+            stack.Debug();
          }
-         else
+         Chunk *paren = pass.parens ? get_func_paren(pc) : Chunk::NullChunkPtr;
+
+         if (  paren->IsNotNullChunk()
+            && func_proto_paren_is_aligned(paren))
          {
-            toadd = pc;
+            AlignStack &stack = get_stack(state.parens, parens_config);
+            stack.Add(paren);
+            stack.Debug();
          }
-         Chunk *tmp = step_back_over_member(toadd);
-         LOG_FMT(LAS, "%s(%d): 'tmp' text is '%s', orig line is %zu, orig col is %zu, level is %zu, brace level is %zu\n",
-                 __func__, __LINE__, tmp->GetLogText(), tmp->GetOrigLine(), tmp->GetOrigCol(),
-                 tmp->GetLevel(), tmp->GetBraceLevel());
-         AlignStack &stack = get_stack(state.names, names_config);
-         stack.Add(tmp);
-         stack.Debug();
          // Reset budget for next prototype transition at this (level, brace_level)
          state.budget = myskip_cfg;
          log_rule_B("align_single_line_brace");
-         look_bro = (pc->Is(E_Token::CT_FUNC_DEF))
+         look_bro = pass.braces
+                    && pc->Is(E_Token::CT_FUNC_DEF)
                     && options::align_single_line_brace();
+      }
+      else if (  with_ctors
+              && is_ctor_name(pc)
+              && !is_after_decl_on_line(pc))
+      {
+         // Constructors and destructors: only the open parenthesis is aligned
+         Chunk *paren = pass.parens ? get_func_paren(pc) : Chunk::NullChunkPtr;
+
+         if (  paren->IsNotNullChunk()
+            && func_proto_paren_is_aligned(paren))
+         {
+            AlignStack &stack = get_stack(state.ctor_parens, parens_config);
+            stack.Add(paren);
+            stack.Debug();
+         }
+         // Reset budget for next constructor transition at this (level, brace_level)
+         state.ctor_budget = myskip_cfg;
+         log_rule_B("align_single_line_brace");
+         look_ctor_bro = pass.braces
+                         && pc->Is(E_Token::CT_FUNC_CLASS_DEF)
+                         && options::align_single_line_brace();
       }
       else if (  look_bro
               && pc->Is(E_Token::CT_BRACE_OPEN)
@@ -249,6 +491,15 @@ void align_func_proto(size_t span)
          stack.Debug();
          look_bro = false;
       }
+      else if (  look_ctor_bro
+              && pc->Is(E_Token::CT_BRACE_OPEN)
+              && pc->TestFlags(PCF_ONE_LINER))
+      {
+         AlignStack &stack = get_stack(state.ctor_braces, braces_config);
+         stack.Add(pc);
+         stack.Debug();
+         look_ctor_bro = false;
+      }
    }
 
    LOG_FMT(LAS, "%s(%d):  as\n", __func__, __LINE__);
@@ -257,6 +508,80 @@ void align_func_proto(size_t span)
    for (auto &entry : states)
    {
       end_stack(entry.second.names);
+      end_stack(entry.second.parens);
       end_stack(entry.second.braces);
+      end_stack(entry.second.ctor_parens);
+      end_stack(entry.second.ctor_braces);
+   }
+} // align_func_proto_pass
+
+
+bool func_proto_paren_is_aligned(Chunk *paren)
+{
+   if (paren->IsNot(E_Token::CT_FPAREN_OPEN))
+   {
+      return(false);
+   }
+   const E_Token parent = paren->GetParentType();
+
+   if (  parent != E_Token::CT_FUNC_PROTO
+      && parent != E_Token::CT_FUNC_DEF
+      && parent != E_Token::CT_FUNC_CLASS_PROTO
+      && parent != E_Token::CT_FUNC_CLASS_DEF)
+   {
+      return(false);
+   }
+   log_rule_B("align_func_proto_paren");
+   log_rule_B("align_func_proto_span");
+   log_rule_B("align_mix_var_proto");
+
+   if (  !options::align_func_proto_paren()
+      || options::align_func_proto_span() == 0
+      || options::align_mix_var_proto())
+   {
+      return(false);
+   }
+   // the function name, before the template arguments if any
+   Chunk *name = paren->GetPrevNc();
+
+   if (name->Is(E_Token::CT_ANGLE_CLOSE))
+   {
+      name = name->GetOpeningParen()->GetPrevNc();
+   }
+
+   if (  !(  is_func_name(name)
+          || is_ctor_name(name))
+      || !is_on_one_line(name, paren)
+      || is_after_decl_on_line(name))
+   {
+      return(false);
+   }
+   // A second parameter list, as in the D template 'T get(T)(int i);', means
+   // that this one is not the function parameter list.
+   return(!paren->GetClosingParen()->GetNextNc()->IsParenOpen());
+} // func_proto_paren_is_aligned
+
+
+void align_func_proto(size_t span)
+{
+   LOG_FUNC_ENTRY();
+
+   log_rule_B("align_func_proto_paren");
+
+   if (!options::align_func_proto_paren())
+   {
+      align_func_proto_pass(span, NAMES_AND_BRACES);
+      return;
+   }
+   align_func_proto_pass(span, NAMES_ONLY);
+   align_func_proto_pass(span, PARENS_ONLY);
+
+   log_rule_B("align_single_line_func");
+   log_rule_B("align_single_line_brace");
+
+   if (  options::align_single_line_func()
+      && options::align_single_line_brace())
+   {
+      align_func_proto_pass(span, BRACES_ONLY);
    }
 } // align_func_proto
