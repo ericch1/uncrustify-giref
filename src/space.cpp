@@ -53,6 +53,32 @@ static iarf_e ensure_force_space(Chunk const *first, Chunk const *second, iarf_e
 
 
 /**
+ * Whether 'pc' is the sign of an operator function that align_func_proto (or
+ * align_var_def_brace with align_mix_var_proto) aligns, as '==' in
+ * 'bool operator==(int) const;'.
+ */
+static bool is_aligned_operator_sign(Chunk const *pc)
+{
+   if (  pc->GetParentType() != E_Token::CT_OPERATOR
+      || options::align_on_operator()
+      || !(  pc->Is(E_Token::CT_FUNC_PROTO)
+          || (  pc->Is(E_Token::CT_FUNC_DEF)
+             && options::align_single_line_func())))
+   {
+      return(false);
+   }
+
+   if (options::align_mix_var_proto())
+   {
+      return(  options::align_var_def_span() > 0
+            || options::align_var_class_span() > 0
+            || options::align_var_struct_span() > 0);
+   }
+   return(options::align_func_proto_span() > 0);
+}
+
+
+/**
  * Decides how to change inter-chunk spacing.
  * Note that the order of the if statements is VERY important.
  *
@@ -3023,7 +3049,17 @@ static iarf_e do_space(Chunk *first, Chunk *second, int &min_sp)
    {
       // Add or remove space between 'operator' and operator sign.
       log_rule("sp_after_operator");
-      return(options::sp_after_operator());
+      iarf_e arg = options::sp_after_operator();
+
+      // The operator sign is aligned with spaces before it: with 'ignore',
+      // the next run would count one space there instead of none.
+      if (  arg == IARF_IGNORE
+         && is_aligned_operator_sign(second))
+      {
+         log_rule("sp_after_operator | REMOVE (aligned)");
+         return(IARF_REMOVE);
+      }
+      return(arg);
    }
 
    if (  second->Is(E_Token::CT_FUNC_PROTO)

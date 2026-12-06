@@ -610,6 +610,10 @@ sp_before_constr_colon          = add      # ignore/add/remove/force
 sp_before_case_colon            = remove   # ignore/add/remove/force
 
 # Add or remove space between 'operator' and operator sign.
+#
+# If 'ignore', it is treated as 'remove' in the operator prototypes aligned
+# by align_func_proto_span (or align_var_*_span with align_mix_var_proto),
+# if align_on_operator=false. Words such as 'new' keep one space.
 sp_after_operator               = ignore   # ignore/add/remove/force
 
 # Add or remove space between the operator symbol and the open parenthesis, as

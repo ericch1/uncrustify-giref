@@ -760,6 +760,10 @@ extern Option<iarf_e>
 sp_before_case_colon; // = IARF_REMOVE
 
 // Add or remove space between 'operator' and operator sign.
+//
+// If 'ignore', it is treated as 'remove' in the operator prototypes aligned
+// by align_func_proto_span (or align_var_*_span with align_mix_var_proto),
+// if align_on_operator=false. Words such as 'new' keep one space.
 extern Option<iarf_e>
 sp_after_operator;
 
